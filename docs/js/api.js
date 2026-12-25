@@ -154,7 +154,7 @@ export class FriKodeApi {
         action: "start",
         provider
       })
-    }, 25000);
+    }, 50000);
   }
 
   async stopTunnel() {

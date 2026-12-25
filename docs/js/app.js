@@ -2923,7 +2923,7 @@ You are currently viewing FriKode hosted live on GitHub Pages!
     this.tunnelActive = !!tunnel.active;
     this.tunnelUrl = tunnel.url || null;
 
-    if (tunnel.url) {
+    if (tunnel.active && tunnel.url) {
       if (this.session) this.session.public_url = tunnel.url;
       const topbarAddr = document.getElementById("topbarAddress");
       if (topbarAddr) topbarAddr.textContent = tunnel.url;
@@ -2933,6 +2933,13 @@ You are currently viewing FriKode hosted live on GitHub Pages!
       if (publicRow) publicRow.style.display = "flex";
       const publicAddr = document.getElementById("modalHostPublicAddress");
       if (publicAddr) publicAddr.textContent = tunnel.url;
+    } else {
+      if (this.session) this.session.public_url = null;
+      const publicRow = document.getElementById("modalHostPublicRow");
+      if (publicRow) publicRow.style.display = "none";
+      const publicAddr = document.getElementById("modalHostPublicAddress");
+      if (publicAddr) publicAddr.textContent = "Inactive";
+      this._updateNetworkUI();
     }
 
     // Topbar Beacon & Label
@@ -2968,7 +2975,11 @@ You are currently viewing FriKode hosted live on GitHub Pages!
 
     if (modalStatusText) {
       if (tunnel.active) {
-        const provLabel = tunnel.provider === "cloudflare" ? "Cloudflare" : (tunnel.provider === "pinggy" ? "Pinggy" : "Public Link");
+        const provLabel = tunnel.provider === "cloudflare"
+          ? "Cloudflare"
+          : (tunnel.provider === "pinggy"
+            ? "Pinggy"
+            : (tunnel.provider === "localhost_run" ? "localhost.run" : "Public Link"));
         modalStatusText.textContent = `Remote Active (${provLabel})`;
       } else if (tunnel.error) {
         modalStatusText.textContent = `Remote Failed`;

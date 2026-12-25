@@ -65,8 +65,13 @@ class FriKodeServer:
         self.port = port
         self.public_url = public_url or os.environ.get("PUBLIC_URL") or os.environ.get("APP_URL")
         self.tunnel_manager = get_tunnel_manager(self.port)
+        self._public_url_from_tunnel = False
         if self.public_url:
-            self.tunnel_manager.set_custom_url(self.public_url)
+            if self.tunnel_manager.is_active() and self.tunnel_manager.public_url == self.public_url and self.tunnel_manager.active_provider != "custom":
+                # Keep the already-running managed tunnel alive instead of replacing it with a custom URL (which stops the process).
+                self._public_url_from_tunnel = True
+            else:
+                self.tunnel_manager.set_custom_url(self.public_url)
 
         self.base_workspaces_dir = os.path.abspath(workspace_path)
         self.workspace = Workspace(self.base_workspaces_dir)
@@ -110,7 +115,7 @@ class FriKodeServer:
 
             response.headers["Access-Control-Allow-Origin"] = "*"
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, X-Session-Code, Cache-Control, X-Pinggy-No-Screen"
             response.headers["Access-Control-Max-Age"] = "86400"
             return response
 
@@ -219,6 +224,7 @@ class FriKodeServer:
                 url = await asyncio.to_thread(self.tunnel_manager.start, provider=provider)
                 if url:
                     self.public_url = url
+                    self._public_url_from_tunnel = True
                 status = self.tunnel_manager.get_status()
                 await self.broadcast_collaboration({
                     "type": "tunnel_update",
@@ -229,6 +235,7 @@ class FriKodeServer:
             elif action == "stop":
                 await asyncio.to_thread(self.tunnel_manager.stop)
                 self.public_url = None
+                self._public_url_from_tunnel = False
                 status = self.tunnel_manager.get_status()
                 await self.broadcast_collaboration({
                     "type": "tunnel_update",
@@ -241,6 +248,7 @@ class FriKodeServer:
                 if custom_url:
                     url = self.tunnel_manager.set_custom_url(custom_url)
                     self.public_url = url
+                    self._public_url_from_tunnel = False
                 status = self.tunnel_manager.get_status()
                 await self.broadcast_collaboration({
                     "type": "tunnel_update",
@@ -265,8 +273,12 @@ class FriKodeServer:
             ips = [{"ip": "127.0.0.1", "label": "Localhost (Loopback)", "is_primary": True}]
             primary_ip = "127.0.0.1"
 
-        # Determine public URL (from tunnel, env var, or forwarded headers)
-        resolved_public_url = self.public_url or self.tunnel_manager.public_url
+        # Determine public URL (from active tunnel, explicit env/custom URL, or forwarded headers)
+        tunnel_status = self.tunnel_manager.get_status()
+        if self._public_url_from_tunnel and not tunnel_status["active"]:
+            self.public_url = None
+            self._public_url_from_tunnel = False
+        resolved_public_url = tunnel_status["url"] or (None if self._public_url_from_tunnel else self.public_url)
         if not resolved_public_url:
             forwarded_proto = request.headers.get("X-Forwarded-Proto")
             forwarded_host = request.headers.get("X-Forwarded-Host")
@@ -279,7 +291,7 @@ class FriKodeServer:
             "ips": ips,
             "port": self.port,
             "public_url": resolved_public_url,
-            "tunnel": self.tunnel_manager.get_status(),
+            "tunnel": tunnel_status,
             "workspace_name": ws.name,
             "workspace_path": ws.root_path,
             "peer_count": len(self.peers),

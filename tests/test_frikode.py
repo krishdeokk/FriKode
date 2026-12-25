@@ -315,6 +315,61 @@ class TestTunnelManager(unittest.TestCase):
         self.assertFalse(manager.is_active())
         self.assertIsNone(manager.public_url)
 
+    def test_extract_tunnel_url_filters_banners(self):
+        from frikode.tunnel import _extract_tunnel_url
+
+        # Pinggy: ignore dashboard / docs / root site, accept tunnel URLs
+        self.assertIsNone(_extract_tunnel_url("pinggy", "Upgrade to Pinggy Pro: https://dashboard.pinggy.io"))
+        self.assertIsNone(_extract_tunnel_url("pinggy", "Visit https://pinggy.io for more info"))
+        self.assertIsNone(_extract_tunnel_url("pinggy", "Docs at https://docs.pinggy.io/guides"))
+        self.assertEqual(
+            _extract_tunnel_url("pinggy", "https://abc123.free.pinggy.net"),
+            "https://abc123.free.pinggy.net",
+        )
+        self.assertEqual(
+            _extract_tunnel_url("pinggy", "https://xyz-1.run.pinggy-free.link/"),
+            "https://xyz-1.run.pinggy-free.link",
+        )
+
+        # localhost.run: ignore admin/docs banners, accept *.lhr.life / *.lhr.pro
+        self.assertIsNone(_extract_tunnel_url("localhost_run", "To set up custom domains go to https://admin.localhost.run/"))
+        self.assertIsNone(_extract_tunnel_url("localhost_run", "Visit https://localhost.run/docs/"))
+        self.assertEqual(
+            _extract_tunnel_url("localhost_run", "abc123.app.lhr.life tunneled with tls termination, https://abc123.app.lhr.life"),
+            "https://abc123.app.lhr.life",
+        )
+
+        # Cloudflare
+        self.assertEqual(
+            _extract_tunnel_url("cloudflare", "INF |  https://cool-word-1234.trycloudflare.com  |"),
+            "https://cool-word-1234.trycloudflare.com",
+        )
+
+    def test_server_preserves_active_managed_tunnel(self):
+        from unittest.mock import patch, MagicMock
+        from frikode.tunnel import get_tunnel_manager
+        from frikode.server import FriKodeServer
+
+        tmp_dir = tempfile.mkdtemp(prefix="frikode_tunnel_srv_")
+        try:
+            mgr = get_tunnel_manager(port=4123)
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            mgr._process = fake_proc
+            mgr.public_url = "https://keep-me.free.pinggy.net"
+            mgr.active_provider = "pinggy"
+
+            with patch.object(mgr, "stop", wraps=mgr.stop) as stop_mock:
+                server = FriKodeServer(tmp_dir, port=4123, public_url="https://keep-me.free.pinggy.net")
+                stop_mock.assert_not_called()
+                self.assertEqual(server.tunnel_manager.active_provider, "pinggy")
+                self.assertTrue(server._public_url_from_tunnel)
+        finally:
+            mgr._process = None
+            mgr.public_url = None
+            mgr.active_provider = None
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 class TestCodeRunner(unittest.TestCase):
     def setUp(self):
