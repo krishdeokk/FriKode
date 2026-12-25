@@ -4,7 +4,7 @@
  */
 
 import * as Y from "../vendor/yjs.bundle.mjs";
-import { WebsocketProvider } from "../vendor/y-websocket.bundle.mjs";
+import { MqttYjsProvider } from "./mqtt-yjs-provider.js";
 import { api } from "./api.js";
 import { EditorManager } from "./editor.js";
 import { Icons, getFileIcon } from "./icons.js";
@@ -1005,10 +1005,12 @@ class FriKodeApp {
       const isStandaloneStatic = this._isStaticMode();
 
       // 1. If backend exists, create session on backend
+      let backendSessionCode = null;
       if (!isStandaloneStatic) {
         try {
           const res = await api.createSession(workspaceInput, false, template, folderFiles);
           if (!this.session) this.session = {};
+          backendSessionCode = res.session_code;
           this.session.session_code = res.session_code;
           this.session.workspace_name = res.workspace_name;
           api.setSessionCode(res.session_code);
@@ -1019,9 +1021,9 @@ class FriKodeApp {
 
       // 2. Always persist workspace into local WorkspaceStore
       const initialFiles = folderFiles || (template === "blank" ? {} : null);
-      const ws = this.workspaceStore.createWorkspace(workspaceInput, template, this.session?.session_code, initialFiles);
+      const ws = this.workspaceStore.createWorkspace(workspaceInput, template, backendSessionCode, initialFiles);
       if (!this.session) this.session = {};
-      this.session.session_code = this.session.session_code || ws.session_code;
+      this.session.session_code = backendSessionCode || ws.session_code;
       this.session.workspace_name = ws.name;
       this.session.template = template;
 
@@ -1570,23 +1572,48 @@ class FriKodeApp {
       this._presenceProvider = null;
     }
     try {
-      const cleanCode = (code || "FRI-PEER").toUpperCase().trim().replace(/^FRI-/, "FRI-");
-      const wsUrl = "wss://demos.yjs.dev/ws";
+      const rawCode = (code || "FRI-PEER").toUpperCase().trim();
+      const cleanCode = rawCode.startsWith("FRI-") ? rawCode : `FRI-${rawCode}`;
       const roomName = `frikode-${cleanCode}-presence`;
       const doc = new Y.Doc();
-      this._presenceProvider = new WebsocketProvider(wsUrl, roomName, doc, { connect: true });
+      this._presenceProvider = new MqttYjsProvider(roomName, doc, { connect: true });
       this._filesMap = doc.getMap("workspace_files");
+      this._metaMap = doc.getMap("workspace_meta");
 
-      // Synchronize workspace files from the shared map in real time
+      let relayWarned = false;
+      this._presenceProvider.on("status", ({ status }) => {
+        if (status === "connected") {
+          relayWarned = false;
+          const pingText = document.getElementById("statusPingText");
+          if (pingText) pingText.textContent = `Live Web • Synced`;
+        } else if (status === "disconnected" && !relayWarned) {
+          relayWarned = true;
+          const pingText = document.getElementById("statusPingText");
+          if (pingText) pingText.textContent = `Relay Reconnecting...`;
+        }
+      });
+      this._presenceProvider.on("connection-error", () => {
+        if (!relayWarned) {
+          relayWarned = true;
+          const pingText = document.getElementById("statusPingText");
+          if (pingText) pingText.textContent = `Relay Reconnecting...`;
+          showToast("Sync relay connection interrupted — failing over automatically...", "info");
+        }
+      });
+
+      // Synchronize workspace metadata and files from the shared map in real time
       this._filesMap.observe(() => {
         this._syncFilesFromMap();
+      });
+      this._metaMap.observe(() => {
+        this._syncMetaFromMap();
       });
 
       // When the presence room finishes initial synchronization:
       this._presenceProvider.on("sync", (isSynced) => {
         if (isSynced) {
           if (this._filesMap.size === 0 && this.role === "host") {
-            // First peer (Host) in the room: publish local active workspace files for this session
+            // First peer (Host) in the room: publish local active workspace metadata & files for this session
             let activeWs = null;
             if (this.session?.session_code) {
               activeWs = this.workspaceStore.getWorkspaceByCode(this.session.session_code);
@@ -1596,6 +1623,10 @@ class FriKodeApp {
               if (activeCandidate && (!this.session?.session_code || activeCandidate.session_code === this.session.session_code)) {
                 activeWs = activeCandidate;
               }
+            }
+            if (activeWs) {
+              this._metaMap.set("name", activeWs.name);
+              this._metaMap.set("template", activeWs.template || "blank");
             }
             if (activeWs && activeWs.files) {
               Object.values(activeWs.files).forEach(f => {
@@ -1609,7 +1640,8 @@ class FriKodeApp {
               });
             }
           } else {
-            // Joining peer: receive all files from the workspace
+            // Joining peer: receive workspace metadata & all files from the host
+            this._syncMetaFromMap();
             this._syncFilesFromMap();
           }
         }
@@ -1643,6 +1675,27 @@ class FriKodeApp {
       });
     } catch (err) {
       console.warn("[FriKode] Static presence relay error:", err);
+    }
+  }
+
+  _syncMetaFromMap() {
+    if (!this._metaMap || this._metaMap.size === 0) return;
+    const remoteName = this._metaMap.get("name");
+    const remoteTemplate = this._metaMap.get("template");
+    if (!remoteName) return;
+    if (this.session) {
+      this.session.workspace_name = remoteName;
+      if (remoteTemplate) this.session.template = remoteTemplate;
+    }
+    const titleEl = document.getElementById("topbarProjectName");
+    if (titleEl) titleEl.textContent = remoteName;
+    if (this.session?.session_code) {
+      const activeWs = this.workspaceStore.getWorkspaceByCode(this.session.session_code);
+      if (activeWs) {
+        activeWs.name = remoteName;
+        if (remoteTemplate) activeWs.template = remoteTemplate;
+        this.workspaceStore.saveWorkspace(activeWs);
+      }
     }
   }
 
@@ -1812,12 +1865,25 @@ class FriKodeApp {
       const nameInput = document.getElementById("joinNameInput").value.trim() || "Participant";
 
       const isGitHubPages = window.location.hostname.endsWith("github.io");
-      const isCode = !rawInput || (/^(FRI-)?[A-Za-z0-9]{4,8}$/i.test(rawInput) && !rawInput.includes(".") && !rawInput.includes(":") && !rawInput.includes("/"));
+      let urlRoomCode = null;
+      let normalizedInputUrl = null;
+      if (rawInput && (rawInput.startsWith("http://") || rawInput.startsWith("https://"))) {
+        try {
+          const parsedInput = new URL(rawInput);
+          urlRoomCode = parsedInput.searchParams.get("code") || parsedInput.searchParams.get("session") || parsedInput.searchParams.get("room");
+          normalizedInputUrl = parsedInput.origin;
+        } catch (_) {}
+      }
+
+      const isCode = !rawInput ||
+        (/^(FRI-)?[A-Za-z0-9]{4,8}$/i.test(rawInput) && !rawInput.includes(".") && !rawInput.includes(":") && !rawInput.includes("/")) ||
+        (!!urlRoomCode && normalizedInputUrl && (normalizedInputUrl === window.location.origin || rawInput.includes("github.io")));
       let targetUrl;
 
       if (isCode) {
-        const cleanCode = rawInput 
-          ? (rawInput.toUpperCase().startsWith("FRI-") ? rawInput.toUpperCase() : `FRI-${rawInput.toUpperCase()}`)
+        const effectiveCode = urlRoomCode || rawInput;
+        const cleanCode = effectiveCode
+          ? (effectiveCode.toUpperCase().startsWith("FRI-") ? effectiveCode.toUpperCase() : `FRI-${effectiveCode.toUpperCase()}`)
           : (this.session?.session_code || "FRI-PEER");
 
         this.user.name = nameInput;
@@ -1852,16 +1918,23 @@ class FriKodeApp {
         }
 
         targetUrl = window.location.origin;
-        if (rawInput && this.session?.session_code) {
-          const cleanEntered = rawInput.toUpperCase().replace(/^FRI-/, "");
+        if (effectiveCode) {
+          api.setSessionCode(cleanCode);
+        }
+        if (effectiveCode && this.session?.session_code) {
+          const cleanEntered = effectiveCode.toUpperCase().replace(/^FRI-/, "");
           const cleanActual = this.session.session_code.toUpperCase().replace(/^FRI-/, "");
           if (cleanEntered !== cleanActual) {
-            showToast(`Session code "${rawInput.toUpperCase()}" does not match active session (${this.session.session_code})`, "error");
+            showToast(`Session code "${effectiveCode.toUpperCase()}" does not match active session (${this.session.session_code})`, "error");
             return;
           }
         }
       } else {
-        targetUrl = this._normalizeAddress(rawInput);
+        targetUrl = normalizedInputUrl || this._normalizeAddress(rawInput);
+        if (urlRoomCode) {
+          const cleanUrlCode = urlRoomCode.toUpperCase().startsWith("FRI-") ? urlRoomCode.toUpperCase() : `FRI-${urlRoomCode.toUpperCase()}`;
+          api.setSessionCode(cleanUrlCode);
+        }
       }
 
       this.user.name = nameInput;
@@ -3834,20 +3907,34 @@ You are currently viewing FriKode hosted live on GitHub Pages!
   }
 
   _getInviteUrl() {
-    if (this.tunnelUrl) return this.tunnelUrl;
-    if (this.session?.public_url) return this.session.public_url;
+    const code = this.session?.session_code;
+    const withRoom = (baseUrl) => {
+      if (!code || !baseUrl) return baseUrl;
+      try {
+        const u = new URL(baseUrl);
+        if (!u.searchParams.get("room") && !u.searchParams.get("session") && !u.searchParams.get("code")) {
+          u.searchParams.set("room", code);
+        }
+        return u.toString();
+      } catch (_) {
+        return baseUrl;
+      }
+    };
+
+    if (this.tunnelUrl) return withRoom(this.tunnelUrl);
+    if (this.session?.public_url) return withRoom(this.session.public_url);
     const isGitHubPages = window.location.hostname.endsWith("github.io");
     if (isGitHubPages) {
-      const code = this.session?.session_code || "FRI-READY";
+      const safeCode = code || "FRI-READY";
       const base = window.location.origin + window.location.pathname;
-      return `${base}?room=${code}`;
+      return `${base}?room=${safeCode}`;
     }
     if (!this.session) return window.location.origin;
     const isRemote = window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";
-    if (isRemote) return window.location.origin;
+    if (isRemote) return withRoom(window.location.origin);
     const ip = this.session.primary_ip || window.location.hostname;
     const port = this.session.port || window.location.port || 4000;
-    return `http://${ip}:${port}`;
+    return withRoom(`http://${ip}:${port}`);
   }
 
   _normalizeAddress(raw) {

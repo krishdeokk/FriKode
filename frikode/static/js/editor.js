@@ -5,6 +5,7 @@
 
 import * as Y from "../vendor/yjs.bundle.mjs";
 import { WebsocketProvider } from "../vendor/y-websocket.bundle.mjs";
+import { MqttYjsProvider } from "./mqtt-yjs-provider.js";
 import { CodeMirrorBinding } from "../vendor/y-codemirror.bundle.mjs";
 import { api } from "./api.js";
 import { Icons, getFileIcon } from "./icons.js";
@@ -210,20 +211,21 @@ export class EditorManager {
     }
 
     const isStandaloneStatic = this._isStaticMode();
-    let wsUrl, roomName;
+    let provider;
     const cleanPath = path.replace(/^\.\//, "").trim();
     if (isStandaloneStatic) {
-      // Connect to public demo relay for peer-to-peer real-time sync with teammates
-      wsUrl = "wss://demos.yjs.dev/ws";
-      const cleanCode = (this.sessionCode || "public-room").toUpperCase().trim().replace(/^FRI-/, "FRI-");
-      roomName = `frikode-${cleanCode}-${cleanPath}`;
+      // Sync peer-to-peer over MQTT/WSS (with automatic broker failover + BroadcastChannel)
+      const rawCode = (this.sessionCode || "FRI-PUBLIC").toUpperCase().trim();
+      const cleanCode = rawCode.startsWith("FRI-") ? rawCode : `FRI-${rawCode}`;
+      const roomName = `frikode-${cleanCode}-${cleanPath}`;
+      provider = new MqttYjsProvider(roomName, ydoc, { connect: true });
     } else {
-      wsUrl = `${protocol}//${host}/ws/yjs`;
-      const cleanCode = (this.sessionCode || "default").toUpperCase().trim();
-      roomName = `${cleanCode}/${cleanPath}`;
+      const wsUrl = `${protocol}//${host}/ws/yjs`;
+      const rawCode = (this.sessionCode || "default").toUpperCase().trim();
+      const cleanCode = rawCode === "DEFAULT" ? "default" : (rawCode.startsWith("FRI-") ? rawCode : `FRI-${rawCode}`);
+      const roomName = `${cleanCode}/${cleanPath}`;
+      provider = new WebsocketProvider(wsUrl, roomName, ydoc, { connect: true });
     }
-
-    const provider = new WebsocketProvider(wsUrl, roomName, ydoc, { connect: true });
 
     // Populate initial content safely:
     // 1. Participants NEVER insert initial content (they strictly receive what is already in the room).
