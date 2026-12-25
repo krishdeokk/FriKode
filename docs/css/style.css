@@ -3057,3 +3057,76 @@ kbd {
   flex-shrink: 0;
 }
 
+/* Host Join Request Modal */
+.join-request-queue-badge {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1.5px solid var(--canvas-border);
+  color: var(--text-dark);
+}
+
+.join-request-card {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  background: var(--canvas-bg);
+  border: 1.5px solid var(--canvas-border);
+  border-radius: 12px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.join-request-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 18px;
+  line-height: 1;
+  color: #ffffff;
+  background: #22d3ee;
+  border: 2px solid var(--text-black);
+  flex-shrink: 0;
+}
+
+.join-request-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+
+.join-request-name {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--text-black);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.join-request-meta {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.join-request-btn {
+  padding: 8px 20px;
+  font-size: 13px;
+  min-width: 96px;
+  justify-content: center;
+}
+
