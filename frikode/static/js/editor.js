@@ -34,6 +34,8 @@ export class EditorManager {
     this.cm = null;
     this.openTabs = new Map(); // path -> { path, name, ydoc, ytext, ymeta, provider, binding, dirty, lang }
     this.activePath = null;
+    this._typingTimers = new Map();
+    this._typingPeers = new Map();
     this.autoSaveTimer = null;
 
     this._initCodeMirror();
@@ -281,6 +283,37 @@ export class EditorManager {
       file: cleanPath
     });
 
+    // Show live "Name is typing..." indicator & keep remote caret badge visible while editing
+    provider.on("remote-activity", ({ clientId, state }) => {
+      const peerUser = state?.user || {};
+      this._markPeerTyping(clientId, peerUser.name || "Collaborator", peerUser.color || "#38bdf8");
+    });
+
+    ytext.observe((_ev, txn) => {
+      if (txn && !txn.local && this.activePath === path && this.cm) {
+        // Keep remote caret labels visible briefly while text is actively streaming in
+        const wrapper = this.cm.getWrapperElement();
+        if (wrapper) {
+          wrapper.querySelectorAll(".remote-caret").forEach((el) => {
+            el.classList.remove("hide-name");
+            el.classList.add("is-typing");
+            clearTimeout(el._typingFadeTimer);
+            el._typingFadeTimer = setTimeout(() => {
+              el.classList.remove("is-typing");
+            }, 1800);
+          });
+        }
+        // Fallback typing indicator for backend WebSocket mode (which doesn't emit remote-activity)
+        const states = provider.awareness.getStates();
+        for (const [cid, st] of states.entries()) {
+          if (cid !== provider.awareness.clientID && st?.user?.name) {
+            this._markPeerTyping(cid, st.user.name, st.user.color || "#38bdf8");
+            break;
+          }
+        }
+      }
+    });
+
     provider.awareness.on("change", () => {
       if (this.onAwarenessChange) {
         const states = [];
@@ -341,6 +374,12 @@ export class EditorManager {
 
     // Bind Y.Text to CodeMirror
     tab.binding = new CodeMirrorBinding(tab.ytext, this.cm, tab.provider.awareness);
+
+        // Clear stale typing state when switching tabs
+        for (const t of this._typingTimers.values()) clearTimeout(t);
+        this._typingTimers.clear();
+        this._typingPeers.clear();
+        this._renderTypingIndicator();
 
     // Update UI elements
     this._updateActiveTabUI();
@@ -477,6 +516,42 @@ export class EditorManager {
       case "cs": return "clike";
       default: return "null";
     }
+  }
+
+  _markPeerTyping(clientId, name, color) {
+    this._typingPeers.set(clientId, { name, color });
+    if (this._typingTimers.has(clientId)) {
+      clearTimeout(this._typingTimers.get(clientId));
+    }
+    this._renderTypingIndicator();
+    this._typingTimers.set(clientId, setTimeout(() => {
+      this._typingPeers.delete(clientId);
+      this._typingTimers.delete(clientId);
+      this._renderTypingIndicator();
+    }, 1800));
+  }
+
+  _renderTypingIndicator() {
+    const el = document.getElementById("editorTypingIndicator");
+    if (!el) return;
+    const peers = Array.from(this._typingPeers.values());
+    if (peers.length === 0) {
+      el.style.display = "none";
+      el.innerHTML = "";
+      return;
+    }
+    const first = peers[0];
+    const safeColor = first.color || "#38bdf8";
+    const label = peers.length === 1
+      ? `${first.name} is typing...`
+      : `${first.name} +${peers.length - 1} typing...`;
+    el.textContent = "";
+    const dot = document.createElement("span");
+    dot.className = "typing-indicator-dot";
+    dot.style.backgroundColor = safeColor;
+    el.appendChild(dot);
+    el.appendChild(document.createTextNode(label));
+    el.style.display = "inline-flex";
   }
 
   _renderTabs() {

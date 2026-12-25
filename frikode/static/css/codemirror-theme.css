@@ -13,6 +13,11 @@
   height: 100%;
 }
 
+/* Leave room above line 1 so remote collaborator name badges are never clipped */
+.cm-s-frikode .CodeMirror-lines {
+  padding-top: 26px;
+}
+
 .cm-s-frikode .CodeMirror-gutters {
   background-color: #fbf9f5;
   border-right: 1.5px solid #dad1c5;
@@ -162,35 +167,65 @@
   margin-left: -1px;
   margin-right: -1px;
   box-sizing: border-box;
-  z-index: 10;
+  z-index: 20;
   height: 1.35em;
   pointer-events: none;
 }
 
 .remote-caret > div {
   position: absolute;
-  top: -1.5em;
+  top: -1.55em;
   left: -2px;
-  font-size: 11px;
+  font-size: 10.5px;
+  line-height: 1.25;
   font-family: "Roboto Mono", monospace;
   font-weight: 750;
   color: #050505;
-  padding: 1px 7px;
+  padding: 2px 7px;
   border-radius: 4px;
   white-space: nowrap;
   pointer-events: none;
-  border: 1px solid rgba(0, 0, 0, 0.2);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
-  transition: opacity 0.25s ease-out;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+  transition: opacity 0.2s ease-out;
   opacity: 1;
+  z-index: 25;
 }
 
 .remote-caret.hide-name > div {
   opacity: 0;
 }
 
+.remote-caret.is-typing > div,
 .remote-caret:hover > div {
   opacity: 1 !important;
+}
+
+.typing-indicator {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dark, #1e293b);
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.05);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  white-space: nowrap;
+}
+
+.typing-indicator-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  animation: typing-pulse 1s ease-in-out infinite;
+}
+
+@keyframes typing-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(0.7); opacity: 0.45; }
 }
 
 .y-line-selection {

@@ -22,6 +22,11 @@ const DEFAULT_BROKERS = [
   "wss://broker.hivemq.com:8884/mqtt",
 ];
 
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+];
+
 const TOPIC_PREFIX = "frikode/v1/";
 const KEEP_ALIVE_SEC = 30;
 const PING_INTERVAL_MS = 20000;
@@ -236,10 +241,15 @@ export class RelayAwareness extends SimpleEmitter {
     }
 
     const prevState = this.states.get(clientId);
+    const prevClock = prevMeta?.clock || 0;
+    // Ignore stale out-of-order awareness updates (e.g. slow MQTT arriving after fast WebRTC)
+    if (prevState !== undefined && clock > 0 && prevClock > 0 && clock < prevClock) {
+      return;
+    }
     const prevJson = prevState ? JSON.stringify(prevState) : null;
     const nextJson = JSON.stringify(state);
     this.states.set(clientId, state);
-    this.meta.set(clientId, { clock: Math.max(clock, prevMeta?.clock || 0), lastUpdated: now });
+    this.meta.set(clientId, { clock: Math.max(clock, prevClock), lastUpdated: now });
 
     if (prevState === undefined) {
       const diff = { added: [clientId], updated: [], removed: [] };
@@ -286,7 +296,7 @@ export class RelayAwareness extends SimpleEmitter {
 }
 
 export class MqttYjsProvider extends SimpleEmitter {
-  constructor(roomName, doc, { brokers = DEFAULT_BROKERS, connect = true, maxBackoffTime = 3000 } = {}) {
+  constructor(roomName, doc, { brokers = DEFAULT_BROKERS, connect = true, maxBackoffTime = 3000, enableP2P = true } = {}) {
     super();
     this.roomname = roomName;
     this.topic = `${TOPIC_PREFIX}${sanitizeTopicSegment(roomName)}`;
@@ -294,6 +304,7 @@ export class MqttYjsProvider extends SimpleEmitter {
     this.brokers = brokers.slice();
     this.brokerIndex = 0;
     this.maxBackoffTime = maxBackoffTime;
+    this.enableP2P = enableP2P;
     this.awareness = new RelayAwareness(doc);
 
     this.ws = null;
@@ -311,13 +322,18 @@ export class MqttYjsProvider extends SimpleEmitter {
     this._packetId = 1;
     this._bc = null;
     this._peerClientId = `fk_${Math.random().toString(36).slice(2, 10)}_${doc.clientID}`;
+    this._rtcPeers = new Map(); // remoteClientId -> { pc, dc, pendingIce, open }
+    this._knownPeers = new Set(); // remote doc.clientIDs seen in this room
 
     this._onDocUpdate = (update, origin) => {
       if (origin === this || this._destroyed) return;
-      this._publish({
+      // Piggyback local awareness so text & cursor arrive in the exact same frame
+      this._publishFast({
         t: "upd",
         sid: this.doc.clientID,
         u: uint8ToBase64(update),
+        a: this.awareness.getLocalState(),
+        c: this._getLocalClock(),
       });
     };
     this.doc.on("update", this._onDocUpdate);
@@ -395,14 +411,167 @@ export class MqttYjsProvider extends SimpleEmitter {
     }
   }
 
+  _publishFast(msgObj) {
+    const payload = JSON.stringify(msgObj);
+    if (this._bc) {
+      try {
+        this._bc.postMessage(payload);
+      } catch (_) {}
+    }
+    let openDcCount = 0;
+    const openPeerIds = new Set();
+    for (const [remoteId, entry] of this._rtcPeers.entries()) {
+      if (entry.dc && entry.dc.readyState === "open") {
+        try {
+          entry.dc.send(payload);
+          openDcCount++;
+          openPeerIds.add(remoteId);
+        } catch (_) {}
+      }
+    }
+    // Only fall back to MQTT when no P2P channel covers every known remote peer
+    let needsMqtt = openDcCount === 0;
+    if (!needsMqtt) {
+      for (const knownId of this._knownPeers) {
+        if (!openPeerIds.has(knownId)) {
+          needsMqtt = true;
+          break;
+        }
+      }
+    }
+    if (needsMqtt && this.ws && this.ws.readyState === WebSocket.OPEN && this.subscribed) {
+      try {
+        this.ws.send(buildPublishPacket(this.topic, payload));
+      } catch (err) {
+        console.warn("[FriKode Relay] Publish failed:", err);
+      }
+    }
+  }
+
   _broadcastLocalAwareness() {
     const localState = this.awareness.getLocalState();
-    this._publish({
+    this._publishFast({
       t: "aw",
       sid: this.doc.clientID,
       a: localState,
       c: this._getLocalClock(),
     });
+  }
+
+  _ensureRtcPeer(remoteId, isOfferer) {
+    if (!this.enableP2P || typeof RTCPeerConnection === "undefined" || this._destroyed || remoteId === this.doc.clientID) {
+      return null;
+    }
+    const existing = this._rtcPeers.get(remoteId);
+    if (existing) {
+      return existing;
+    }
+    let pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    } catch (_) {
+      return null;
+    }
+    const entry = { pc, dc: null, pendingIce: [], open: false };
+    this._rtcPeers.set(remoteId, entry);
+
+    const attachChannel = (dc) => {
+      entry.dc = dc;
+      dc.onopen = () => {
+        entry.open = true;
+        // Send a fresh state sync over the fast direct channel
+        try {
+          const fullUpdate = Y.encodeStateAsUpdate(this.doc);
+          dc.send(JSON.stringify({
+            t: "sync_res",
+            sid: this.doc.clientID,
+            to: remoteId,
+            u: uint8ToBase64(fullUpdate),
+            a: this.awareness.getLocalState(),
+            c: this._getLocalClock(),
+          }));
+        } catch (_) {}
+      };
+      dc.onmessage = (ev) => {
+        if (ev && ev.data) this._handleMessage(ev.data);
+      };
+      dc.onclose = () => {
+        entry.open = false;
+        if (entry.dc === dc) entry.dc = null;
+      };
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && !this._destroyed) {
+        this._publish({
+          t: "rtc_ice",
+          sid: this.doc.clientID,
+          to: remoteId,
+          cand: ev.candidate,
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        this._closeRtcPeer(remoteId);
+      }
+    };
+
+    if (isOfferer) {
+      try {
+        const dc = pc.createDataChannel("frikode-yjs", { ordered: true });
+        attachChannel(dc);
+        pc.createOffer()
+          .then((offer) => pc.setLocalDescription(offer))
+          .then(() => {
+            if (!this._destroyed && pc.localDescription) {
+              this._publish({
+                t: "rtc_offer",
+                sid: this.doc.clientID,
+                to: remoteId,
+                sdp: pc.localDescription,
+              });
+            }
+          })
+          .catch(() => this._closeRtcPeer(remoteId));
+      } catch (_) {
+        this._closeRtcPeer(remoteId);
+        return null;
+      }
+    } else {
+      pc.ondatachannel = (ev) => {
+        if (ev.channel) attachChannel(ev.channel);
+      };
+    }
+
+    return entry;
+  }
+
+  _closeRtcPeer(remoteId) {
+    const entry = this._rtcPeers.get(remoteId);
+    if (!entry) return;
+    this._rtcPeers.delete(remoteId);
+    try {
+      if (entry.dc) entry.dc.close();
+    } catch (_) {}
+    try {
+      if (entry.pc) entry.pc.close();
+    } catch (_) {}
+  }
+
+  _closeAllRtcPeers() {
+    for (const remoteId of Array.from(this._rtcPeers.keys())) {
+      this._closeRtcPeer(remoteId);
+    }
+  }
+
+  _flushPendingIce(entry) {
+    if (!entry || !entry.pc || !entry.pc.remoteDescription) return;
+    while (entry.pendingIce.length > 0) {
+      const cand = entry.pendingIce.shift();
+      entry.pc.addIceCandidate(cand).catch(() => {});
+    }
   }
 
   sendSignal(payload) {
@@ -432,10 +601,60 @@ export class MqttYjsProvider extends SimpleEmitter {
     }
     if (!msg || typeof msg !== "object") return;
     if (msg.sid === this.doc.clientID) return;
+    this._knownPeers.add(msg.sid);
+
+    if (msg.t === "rtc_offer" && msg.to === this.doc.clientID && msg.sdp) {
+      const entry = this._ensureRtcPeer(msg.sid, false);
+      if (entry) {
+        entry.pc.setRemoteDescription(msg.sdp)
+          .then(() => {
+            this._flushPendingIce(entry);
+            return entry.pc.createAnswer();
+          })
+          .then((answer) => entry.pc.setLocalDescription(answer))
+          .then(() => {
+            if (!this._destroyed && entry.pc.localDescription) {
+              this._publish({
+                t: "rtc_answer",
+                sid: this.doc.clientID,
+                to: msg.sid,
+                sdp: entry.pc.localDescription,
+              });
+            }
+          })
+          .catch(() => this._closeRtcPeer(msg.sid));
+      }
+      return;
+    }
+
+    if (msg.t === "rtc_answer" && msg.to === this.doc.clientID && msg.sdp) {
+      const entry = this._rtcPeers.get(msg.sid);
+      if (entry && entry.pc.signalingState === "have-local-offer") {
+        entry.pc.setRemoteDescription(msg.sdp)
+          .then(() => this._flushPendingIce(entry))
+          .catch(() => this._closeRtcPeer(msg.sid));
+      }
+      return;
+    }
+
+    if (msg.t === "rtc_ice" && msg.to === this.doc.clientID && msg.cand) {
+      const entry = this._rtcPeers.get(msg.sid) || this._ensureRtcPeer(msg.sid, false);
+      if (entry) {
+        if (entry.pc.remoteDescription) {
+          entry.pc.addIceCandidate(msg.cand).catch(() => {});
+        } else {
+          entry.pendingIce.push(msg.cand);
+        }
+      }
+      return;
+    }
 
     if (msg.t === "sync_req") {
       if (msg.a !== undefined) {
         this.awareness.applyRemoteState(msg.sid, msg.a, msg.c || 0);
+      }
+      if (this.doc.clientID > msg.sid) {
+        this._ensureRtcPeer(msg.sid, true);
       }
       try {
         const fullUpdate = Y.encodeStateAsUpdate(this.doc);
@@ -454,15 +673,19 @@ export class MqttYjsProvider extends SimpleEmitter {
     }
 
     if (msg.t === "sync_res") {
-      if (msg.a !== undefined) {
-        this.awareness.applyRemoteState(msg.sid, msg.a, msg.c || 0);
-      }
+      // Apply document state BEFORE awareness so cursor positions resolve immediately
       if (msg.u) {
         try {
           Y.applyUpdate(this.doc, base64ToUint8(msg.u), this);
         } catch (err) {
           console.warn("[FriKode Relay] Failed to apply sync_res:", err);
         }
+      }
+      if (msg.a !== undefined) {
+        this.awareness.applyRemoteState(msg.sid, msg.a, msg.c || 0);
+      }
+      if (this.doc.clientID > msg.sid) {
+        this._ensureRtcPeer(msg.sid, true);
       }
       if (this._syncGraceTimer) {
         clearTimeout(this._syncGraceTimer);
@@ -475,16 +698,26 @@ export class MqttYjsProvider extends SimpleEmitter {
     }
 
     if (msg.t === "upd" && msg.u) {
+      // Apply text update BEFORE cursor awareness so the caret lands on the exact new character
       try {
         Y.applyUpdate(this.doc, base64ToUint8(msg.u), this);
       } catch (err) {
         console.warn("[FriKode Relay] Failed to apply update:", err);
       }
+      if (msg.a !== undefined) {
+        this.awareness.applyRemoteState(msg.sid, msg.a, msg.c || 0);
+      }
+      const peerState = this.awareness.getStates().get(msg.sid);
+      this.emit("remote-activity", [{ clientId: msg.sid, state: peerState }]);
       return;
     }
 
     if (msg.t === "aw") {
       this.awareness.applyRemoteState(msg.sid, msg.a, msg.c || 0);
+      if (msg.a === null) {
+        this._knownPeers.delete(msg.sid);
+        this._closeRtcPeer(msg.sid);
+      }
       return;
     }
 
@@ -696,6 +929,8 @@ export class MqttYjsProvider extends SimpleEmitter {
   disconnect() {
     this.shouldConnect = false;
     this._clearTimers();
+    this._closeAllRtcPeers();
+    this._knownPeers.clear();
     if (this.ws) {
       const sock = this.ws;
       try {

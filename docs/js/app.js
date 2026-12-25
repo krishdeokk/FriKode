@@ -1581,7 +1581,7 @@ class FriKodeApp {
     if (this.role !== "host") return;
     try {
       const gateRoom = `frikode-${cleanCode}-join-gate`;
-      this._joinGateProvider = new MqttYjsProvider(gateRoom, new Y.Doc(), { connect: true });
+      this._joinGateProvider = new MqttYjsProvider(gateRoom, new Y.Doc(), { connect: true, enableP2P: false });
       this._joinGateProvider.on("signal", (payload) => {
         if (!payload || payload.type !== "join_request" || this.role !== "host") return;
         // Acknowledge immediately so the waiting peer knows the host is online.
@@ -1707,7 +1707,7 @@ class FriKodeApp {
     return new Promise((resolve) => {
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const gateRoom = `frikode-${cleanCode}-join-gate`;
-      const gate = new MqttYjsProvider(gateRoom, new Y.Doc(), { connect: true });
+      const gate = new MqttYjsProvider(gateRoom, new Y.Doc(), { connect: true, enableP2P: false });
       let settled = false;
       let acked = false;
       let resendTimer = null;
