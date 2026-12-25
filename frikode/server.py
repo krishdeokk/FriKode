@@ -93,6 +93,8 @@ class FriKodeServer:
         # Presence & Signaling state
         # client_id -> {"id", "name", "color", "role", "active_file", "ws"}
         self.peers: Dict[str, Dict[str, Any]] = {}
+        self.peer_sockets: Dict[str, web.WebSocketResponse] = {}
+        self.pending_joins: Dict[str, Dict[str, Any]] = {}
         self.signaling_sockets: Set[web.WebSocketResponse] = set()
 
         # Yjs CRDT room management
@@ -607,6 +609,7 @@ class FriKodeServer:
                             "active_file": None,
                             "joined_at": time.time()
                         }
+                        self.peer_sockets[client_id] = ws
 
                         # Send current presence list to all
                         await self.broadcast_peers()
@@ -615,6 +618,69 @@ class FriKodeServer:
                             "type": "peer_joined",
                             "peer": self.peers[client_id]
                         }, exclude_ws=ws)
+
+                    elif msg_type == "join_request":
+                        req_id = payload.get("request_id") or f"req_{int(time.time() * 1000)}"
+                        req_name = (payload.get("name") or "Anonymous Coder").strip() or "Anonymous Coder"
+                        req_color = payload.get("color") or "#38bdf8"
+                        req_code = payload.get("session_code") or self.session_code
+
+                        host_sockets = [
+                            sock for pid, sock in self.peer_sockets.items()
+                            if pid in self.peers and self.peers[pid].get("role") == "host" and not sock.closed
+                        ]
+                        if not host_sockets:
+                            await ws.send_str(json.dumps({
+                                "type": "join_no_host",
+                                "request_id": req_id
+                            }))
+                        else:
+                            self.pending_joins[req_id] = {
+                                "ws": ws,
+                                "name": req_name,
+                                "color": req_color,
+                                "session_code": req_code,
+                                "created_at": time.time()
+                            }
+                            req_msg = json.dumps({
+                                "type": "join_request",
+                                "request_id": req_id,
+                                "name": req_name,
+                                "color": req_color,
+                                "session_code": req_code
+                            })
+                            for hs in host_sockets:
+                                try:
+                                    await hs.send_str(req_msg)
+                                except Exception:
+                                    pass
+
+                    elif msg_type == "join_ack":
+                        req_id = payload.get("request_id")
+                        pending = self.pending_joins.get(req_id) if req_id else None
+                        if pending and pending["ws"] and not pending["ws"].closed:
+                            try:
+                                await pending["ws"].send_str(json.dumps({
+                                    "type": "join_ack",
+                                    "request_id": req_id
+                                }))
+                            except Exception:
+                                pass
+
+                    elif msg_type == "join_response":
+                        req_id = payload.get("request_id")
+                        approved = bool(payload.get("approved"))
+                        sender_role = self.peers.get(client_id, {}).get("role") if client_id else None
+                        if sender_role == "host" and req_id:
+                            pending = self.pending_joins.pop(req_id, None)
+                            if pending and pending["ws"] and not pending["ws"].closed:
+                                try:
+                                    await pending["ws"].send_str(json.dumps({
+                                        "type": "join_approved" if approved else "join_declined",
+                                        "request_id": req_id
+                                    }))
+                                except Exception:
+                                    pass
 
                     elif msg_type == "update_profile":
                         if client_id and client_id in self.peers:
@@ -678,6 +744,12 @@ class FriKodeServer:
                     break
         finally:
             self.signaling_sockets.discard(ws)
+            stale_reqs = [rid for rid, info in self.pending_joins.items() if info.get("ws") is ws]
+            for rid in stale_reqs:
+                self.pending_joins.pop(rid, None)
+            if client_id and client_id in self.peer_sockets:
+                if self.peer_sockets.get(client_id) is ws:
+                    self.peer_sockets.pop(client_id, None)
             if client_id and client_id in self.peers:
                 leaving_peer = self.peers.pop(client_id)
                 await self.broadcast_peers()

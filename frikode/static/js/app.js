@@ -376,6 +376,10 @@ class FriKodeApp {
     this.tunnelActive = false;
     this.tunnelUrl = null;
     this._presenceProvider = null;
+    this._joinGateProvider = null;
+    this._pendingJoinRequests = [];
+    this._activeJoinRequest = null;
+    this._cancelPendingJoin = null;
 
     // Pending file action state (for modals)
     this.pendingCreateType = "file"; // "file" or "folder"
@@ -677,6 +681,9 @@ class FriKodeApp {
 
     // Join Modal
     bindClick("btnCloseJoinModal", () => this.closeModal("joinModal"));
+    bindClick("btnAcceptJoinRequest", () => this.respondToJoinRequest(true));
+    bindClick("btnDeclineJoinRequest", () => this.respondToJoinRequest(false));
+    bindClick("btnCloseJoinRequestModal", () => this.respondToJoinRequest(false));
     bindClick("btnTestJoinConnection", () => this.testJoinPing());
     bindClick("btnConfirmJoin", () => this.confirmJoin());
 
@@ -938,6 +945,11 @@ class FriKodeApp {
   closeModal(modalId) {
     const modal = document.getElementById(modalId);
     if (modal) modal.classList.remove("active");
+    if (modalId === "joinModal" && this._cancelPendingJoin) {
+      const cancel = this._cancelPendingJoin;
+      this._cancelPendingJoin = null;
+      cancel();
+    }
   }
 
   // -------------------------------------------------------------
@@ -1564,6 +1576,310 @@ class FriKodeApp {
     this._renderPeers();
   }
 
+  _startHostJoinGate(cleanCode) {
+    this._stopHostJoinGate();
+    if (this.role !== "host") return;
+    try {
+      const gateRoom = `frikode-${cleanCode}-join-gate`;
+      this._joinGateProvider = new MqttYjsProvider(gateRoom, new Y.Doc(), { connect: true });
+      this._joinGateProvider.on("signal", (payload) => {
+        if (!payload || payload.type !== "join_request" || this.role !== "host") return;
+        // Acknowledge immediately so the waiting peer knows the host is online.
+        this._joinGateProvider.sendSignal({
+          type: "join_ack",
+          request_id: payload.request_id,
+        });
+        this._enqueueJoinRequest({
+          source: "static",
+          request_id: payload.request_id,
+          name: payload.name || "Collaborator",
+          color: payload.color || "#38bdf8",
+          session_code: cleanCode,
+        });
+      });
+    } catch (err) {
+      console.warn("[FriKode] Could not start host join gate:", err);
+    }
+  }
+
+  _stopHostJoinGate() {
+    if (this._joinGateProvider) {
+      try {
+        this._joinGateProvider.destroy();
+      } catch (_) {}
+      this._joinGateProvider = null;
+    }
+  }
+
+  _enqueueJoinRequest(req) {
+    if (!req || !req.request_id) return;
+    if (this._activeJoinRequest && this._activeJoinRequest.request_id === req.request_id) return;
+    if (this._pendingJoinRequests.some(r => r.request_id === req.request_id)) return;
+    this._pendingJoinRequests.push(req);
+    if (!this._activeJoinRequest) {
+      this._showNextJoinRequest();
+    } else {
+      this._updateJoinRequestQueueBadge();
+    }
+  }
+
+  _updateJoinRequestQueueBadge() {
+    const badge = document.getElementById("joinRequestQueueBadge");
+    if (!badge) return;
+    const total = (this._activeJoinRequest ? 1 : 0) + this._pendingJoinRequests.length;
+    if (total > 1) {
+      badge.textContent = `${total} waiting`;
+      badge.style.display = "inline-block";
+    } else {
+      badge.style.display = "none";
+    }
+  }
+
+  _showNextJoinRequest() {
+    const next = this._pendingJoinRequests.shift();
+    if (!next) {
+      this._activeJoinRequest = null;
+      this.closeModal("joinRequestModal");
+      return;
+    }
+    this._activeJoinRequest = next;
+    const nameEl = document.getElementById("joinRequestName");
+    const metaEl = document.getElementById("joinRequestMeta");
+    const avatarEl = document.getElementById("joinRequestAvatar");
+    if (nameEl) nameEl.textContent = next.name || "Collaborator";
+    if (metaEl) metaEl.textContent = `wants to join session ${next.session_code || this.session?.session_code || ""}`.trim();
+    if (avatarEl) {
+      avatarEl.textContent = (next.name || "?").trim().charAt(0).toUpperCase() || "?";
+      avatarEl.style.background = next.color || "#22d3ee";
+    }
+    this._updateJoinRequestQueueBadge();
+    this.openModal("joinRequestModal");
+    showToast(`${next.name} wants to join your session`, "info");
+  }
+
+  respondToJoinRequest(approved) {
+    const req = this._activeJoinRequest;
+    if (!req) {
+      this.closeModal("joinRequestModal");
+      return;
+    }
+    if (req.source === "static" && this._joinGateProvider) {
+      this._joinGateProvider.sendSignal({
+        type: approved ? "join_approved" : "join_declined",
+        request_id: req.request_id,
+      });
+    } else if (req.source === "backend" && this.signalingWs && this.signalingWs.readyState === WebSocket.OPEN) {
+      this.signalingWs.send(JSON.stringify({
+        type: "join_response",
+        request_id: req.request_id,
+        approved: !!approved,
+      }));
+    }
+    if (approved) {
+      this._addActivity(`Accepted ${req.name} into the session`);
+      showToast(`Accepted ${req.name}`, "success");
+    } else {
+      this._addActivity(`Declined join request from ${req.name}`);
+      showToast(`Declined ${req.name}`, "info");
+    }
+    this._activeJoinRequest = null;
+    this._showNextJoinRequest();
+  }
+
+  _setJoinFeedback(text, kind = "info") {
+    const feedback = document.getElementById("joinFeedbackBox");
+    if (!feedback) return;
+    feedback.style.display = "block";
+    if (kind === "success") {
+      feedback.style.background = "rgba(16, 185, 129, 0.15)";
+      feedback.style.color = "#6ee7b7";
+    } else if (kind === "error") {
+      feedback.style.background = "rgba(244, 63, 94, 0.15)";
+      feedback.style.color = "#fda4af";
+    } else {
+      feedback.style.background = "rgba(34, 211, 238, 0.1)";
+      feedback.style.color = "#7dd3fc";
+    }
+    feedback.textContent = text;
+  }
+
+  _requestStaticJoinApproval(cleanCode, name, color) {
+    return new Promise((resolve) => {
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const gateRoom = `frikode-${cleanCode}-join-gate`;
+      const gate = new MqttYjsProvider(gateRoom, new Y.Doc(), { connect: true });
+      let settled = false;
+      let acked = false;
+      let resendTimer = null;
+      let noHostTimer = null;
+      let timeoutTimer = null;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        this._cancelPendingJoin = null;
+        if (resendTimer) clearInterval(resendTimer);
+        if (noHostTimer) clearTimeout(noHostTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        try {
+          gate.destroy();
+        } catch (_) {}
+        resolve(result);
+      };
+
+      this._cancelPendingJoin = () => finish("cancelled");
+
+      const sendRequest = () => {
+        if (settled) return;
+        gate.sendSignal({
+          type: "join_request",
+          request_id: requestId,
+          name,
+          color,
+          session_code: cleanCode,
+        });
+      };
+
+      this._setJoinFeedback("Requesting permission from the host...", "info");
+
+      gate.on("status", ({ status }) => {
+        if (status === "connected" && !settled) {
+          sendRequest();
+        }
+      });
+
+      gate.on("signal", (payload) => {
+        if (settled || !payload || payload.request_id !== requestId) return;
+        if (payload.type === "join_ack") {
+          acked = true;
+          if (noHostTimer) {
+            clearTimeout(noHostTimer);
+            noHostTimer = null;
+          }
+          this._setJoinFeedback("Waiting for the host to accept your request...", "info");
+        } else if (payload.type === "join_approved") {
+          this._setJoinFeedback("Accepted! Joining session...", "success");
+          finish("approved");
+        } else if (payload.type === "join_declined") {
+          this._setJoinFeedback("The host declined your request to join.", "error");
+          finish("declined");
+        }
+      });
+
+      // Retry briefly until the host acknowledges (covers connection setup latency).
+      resendTimer = setInterval(() => {
+        if (!acked && !settled) sendRequest();
+      }, 2500);
+
+      noHostTimer = setTimeout(() => {
+        if (!acked && !settled) {
+          this._setJoinFeedback("No active host responded yet. Ask the host to keep the session open, then try again.", "error");
+          finish("no_host");
+        }
+      }, 12000);
+
+      timeoutTimer = setTimeout(() => {
+        if (!settled) {
+          this._setJoinFeedback("Join request timed out waiting for host approval.", "error");
+          finish("timeout");
+        }
+      }, 60000);
+    });
+  }
+
+  _requestBackendJoinApproval(targetUrl, sessionCode, name, color) {
+    return new Promise((resolve) => {
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let baseHost = window.location.host;
+      let protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      if (targetUrl) {
+        try {
+          const parsed = new URL(targetUrl);
+          baseHost = parsed.host;
+          protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+        } catch (_) {}
+      }
+
+      const wsUrl = `${protocol}//${baseHost}/ws/collaboration`;
+      let ws;
+      let settled = false;
+      let timeoutTimer = null;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        this._cancelPendingJoin = null;
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (ws) {
+          try {
+            ws.close();
+          } catch (_) {}
+          ws = null;
+        }
+        resolve(result);
+      };
+
+      this._cancelPendingJoin = () => finish("cancelled");
+      this._setJoinFeedback("Requesting permission from the host...", "info");
+
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch (_) {
+        this._setJoinFeedback("Could not contact host server for approval.", "error");
+        finish("error");
+        return;
+      }
+
+      ws.onopen = () => {
+        if (settled) return;
+        ws.send(JSON.stringify({
+          type: "join_request",
+          request_id: requestId,
+          name,
+          color,
+          session_code: sessionCode,
+        }));
+      };
+
+      ws.onmessage = (event) => {
+        if (settled) return;
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch (_) {
+          return;
+        }
+        if (msg.request_id !== requestId) return;
+        if (msg.type === "join_ack") {
+          this._setJoinFeedback("Waiting for the host to accept your request...", "info");
+        } else if (msg.type === "join_approved") {
+          this._setJoinFeedback("Accepted! Joining session...", "success");
+          finish("approved");
+        } else if (msg.type === "join_declined") {
+          this._setJoinFeedback("The host declined your request to join.", "error");
+          finish("declined");
+        } else if (msg.type === "join_no_host") {
+          this._setJoinFeedback("No host is currently open in that session.", "error");
+          finish("no_host");
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          this._setJoinFeedback("Could not contact host server for approval.", "error");
+          finish("error");
+        }
+      };
+
+      timeoutTimer = setTimeout(() => {
+        if (!settled) {
+          this._setJoinFeedback("Join request timed out waiting for host approval.", "error");
+          finish("timeout");
+        }
+      }, 60000);
+    });
+  }
+
   _connectStaticPresence(code) {
     if (this._presenceProvider) {
       try {
@@ -1579,6 +1895,11 @@ class FriKodeApp {
       this._presenceProvider = new MqttYjsProvider(roomName, doc, { connect: true });
       this._filesMap = doc.getMap("workspace_files");
       this._metaMap = doc.getMap("workspace_meta");
+      if (this.role === "host") {
+        this._startHostJoinGate(cleanCode);
+      } else {
+        this._stopHostJoinGate();
+      }
 
       let relayWarned = false;
       this._presenceProvider.on("status", ({ status }) => {
@@ -1891,8 +2212,14 @@ class FriKodeApp {
         this.role = "participant";
 
         // If on GitHub Pages or standalone static web mode:
-        // Connect to the room directly without needing a local Python server!
+        // Ask the host for approval before connecting to the room or receiving files.
         if (this._isStaticMode()) {
+          if (btn) btn.innerHTML = `<span>Waiting for host...</span>`;
+          const approval = await this._requestStaticJoinApproval(cleanCode, nameInput, this.user.color);
+          if (approval !== "approved") {
+            return;
+          }
+
           let ws = this.workspaceStore.getWorkspaceByCode(cleanCode);
           if (!ws) {
             ws = this.workspaceStore.createWorkspace(`Session ${cleanCode}`, "blank", cleanCode, {});
@@ -1913,7 +2240,7 @@ class FriKodeApp {
           this.editorManager?.setSessionCode(cleanCode);
           this.closeModal("joinModal");
           await this.enterWorkspace();
-          showToast(`Joined session "${cleanCode}" as ${this.user.name}!`, "success");
+          showToast(`Accepted into session "${cleanCode}"!`, "success");
           return;
         }
 
@@ -1951,15 +2278,27 @@ class FriKodeApp {
       try {
         this.session = await api.getSession();
         api.setSessionCode(this.session.session_code);
-        let ws = this.workspaceStore.getWorkspaceByCode(this.session.session_code);
-        if (!ws) {
-          ws = this.workspaceStore.createWorkspace(this.session.workspace_name || `Session ${this.session.session_code}`, "blank", this.session.session_code, {});
-        } else {
-          this.workspaceStore.setActiveId(ws.id);
-        }
       } catch (err) {
         showToast(`Cannot connect to host: ${err.message || targetUrl}`, "error");
         return;
+      }
+
+      if (btn) btn.innerHTML = `<span>Waiting for host...</span>`;
+      const approval = await this._requestBackendJoinApproval(
+        targetUrl,
+        this.session.session_code,
+        nameInput,
+        this.user.color
+      );
+      if (approval !== "approved") {
+        return;
+      }
+
+      let ws = this.workspaceStore.getWorkspaceByCode(this.session.session_code);
+      if (!ws) {
+        ws = this.workspaceStore.createWorkspace(this.session.workspace_name || `Session ${this.session.session_code}`, "blank", this.session.session_code, {});
+      } else {
+        this.workspaceStore.setActiveId(ws.id);
       }
 
       this.editorManager?.setUser(this.user.name, this.user.color);
@@ -2421,6 +2760,24 @@ You are currently viewing FriKode hosted live on GitHub Pages!
         }
         break;
 
+      case "join_request":
+        if (this.role === "host" && msg.request_id) {
+          if (this.signalingWs && this.signalingWs.readyState === WebSocket.OPEN) {
+            this.signalingWs.send(JSON.stringify({
+              type: "join_ack",
+              request_id: msg.request_id,
+            }));
+          }
+          this._enqueueJoinRequest({
+            source: "backend",
+            request_id: msg.request_id,
+            name: msg.name || "Collaborator",
+            color: msg.color || "#38bdf8",
+            session_code: msg.session_code || this.session?.session_code,
+          });
+        }
+        break;
+
       case "peer_left":
         if (msg.peer) {
           showToast(`${msg.peer.name} left the session.`, "info");
@@ -2837,6 +3194,10 @@ You are currently viewing FriKode hosted live on GitHub Pages!
         } catch (_) {}
         this._presenceProvider = null;
       }
+      this._stopHostJoinGate();
+      this._pendingJoinRequests = [];
+      this._activeJoinRequest = null;
+      this.closeModal("joinRequestModal");
       this.editorManager?.closeAllTabs();
       if (this.signalingWs) this.signalingWs.close();
       this.session = null;

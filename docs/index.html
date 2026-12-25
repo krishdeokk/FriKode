@@ -768,6 +768,30 @@
       </div>
     </div>
 
+    <!-- Host Join Request Approval Modal -->
+    <div class="modal-backdrop" id="joinRequestModal">
+      <div class="modal-box" style="max-width: 420px;">
+        <div class="modal-header">
+          <div class="modal-title">
+            <span>Join Request</span>
+            <span id="joinRequestQueueBadge" style="display: none; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--canvas-bg); border: 1.5px solid var(--canvas-border); color: var(--text-dark); margin-left: 6px;"></span>
+          </div>
+          <button class="modal-close-btn" id="btnCloseJoinRequestModal" title="Decline">✕</button>
+        </div>
+        <div class="modal-body" style="display: flex; align-items: center; gap: 14px;">
+          <div id="joinRequestAvatar" style="width: 46px; height: 46px; border-radius: 999px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff; background: #22d3ee; flex-shrink: 0; border: 2px solid #0f172a;">A</div>
+          <div style="min-width: 0;">
+            <div id="joinRequestName" style="font-size: 15px; font-weight: 700; color: var(--text-dark); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Someone</div>
+            <div id="joinRequestMeta" style="font-size: 12.5px; color: var(--text-muted); margin-top: 2px;">wants to join your session</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="mbot-btn mbot-btn-tan" id="btnDeclineJoinRequest" style="padding: 8px 18px; font-size: 13px;">Decline</button>
+          <button class="mbot-btn mbot-btn-lime" id="btnAcceptJoinRequest" style="padding: 8px 20px; font-size: 13px;">Accept</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Create File / Folder Modal -->
     <div class="modal-backdrop" id="createEntryModal">
       <div class="modal-box" style="max-width: 420px;">

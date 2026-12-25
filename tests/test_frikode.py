@@ -182,6 +182,71 @@ class TestFriKodeServerIntegration(unittest.IsolatedAsyncioTestCase):
             focused = [p["active_file"] for p in msg2["peers"] if p["id"] == "peer_1"]
             self.assertEqual(focused[0], "main.py")
 
+    async def test_join_request_approval_flow(self):
+        ws_url = f"ws://127.0.0.1:{self.port}/ws/collaboration"
+        # 1. Request with no host connected -> join_no_host
+        async with self.session.ws_connect(ws_url) as guest_ws:
+            await guest_ws.send_json({
+                "type": "join_request",
+                "request_id": "req_none",
+                "name": "Early Guest",
+                "color": "#f97316",
+                "session_code": "FRI-TEST",
+            })
+            resp = await guest_ws.receive_json(timeout=3.0)
+            self.assertEqual(resp["type"], "join_no_host")
+            self.assertEqual(resp["request_id"], "req_none")
+
+        # 2. Request with host connected -> host approves and declines
+        async with self.session.ws_connect(ws_url) as host_ws, self.session.ws_connect(ws_url) as guest_ws:
+            await host_ws.send_json({
+                "type": "join",
+                "id": "host_1",
+                "name": "Host",
+                "color": "#22d3ee",
+                "role": "host",
+            })
+            await host_ws.receive_json(timeout=3.0)  # peers_update
+
+            await guest_ws.send_json({
+                "type": "join_request",
+                "request_id": "req_approve",
+                "name": "Alex",
+                "color": "#a855f7",
+                "session_code": "FRI-TEST",
+            })
+            incoming = await host_ws.receive_json(timeout=3.0)
+            self.assertEqual(incoming["type"], "join_request")
+            self.assertEqual(incoming["request_id"], "req_approve")
+            self.assertEqual(incoming["name"], "Alex")
+
+            async def recv_for_req(ws, req_id):
+                while True:
+                    m = await ws.receive_json(timeout=3.0)
+                    if m.get("request_id") == req_id:
+                        return m
+
+            await host_ws.send_json({"type": "join_ack", "request_id": "req_approve"})
+            ack = await recv_for_req(guest_ws, "req_approve")
+            self.assertEqual(ack["type"], "join_ack")
+
+            await host_ws.send_json({"type": "join_response", "request_id": "req_approve", "approved": True})
+            approved = await recv_for_req(guest_ws, "req_approve")
+            self.assertEqual(approved["type"], "join_approved")
+
+            # Decline path
+            await guest_ws.send_json({
+                "type": "join_request",
+                "request_id": "req_decline",
+                "name": "Alex",
+                "color": "#a855f7",
+                "session_code": "FRI-TEST",
+            })
+            await recv_for_req(host_ws, "req_decline")
+            await host_ws.send_json({"type": "join_response", "request_id": "req_decline", "approved": False})
+            declined = await recv_for_req(guest_ws, "req_decline")
+            self.assertEqual(declined["type"], "join_declined")
+
     async def test_public_url_forwarded_headers(self):
         headers = {
             "X-Forwarded-Proto": "https",

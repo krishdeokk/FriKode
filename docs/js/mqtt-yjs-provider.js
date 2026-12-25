@@ -405,6 +405,14 @@ export class MqttYjsProvider extends SimpleEmitter {
     });
   }
 
+  sendSignal(payload) {
+    this._publish({
+      t: "sig",
+      sid: this.doc.clientID,
+      p: payload,
+    });
+  }
+
   _requestSync() {
     this._publish({
       t: "sync_req",
@@ -477,6 +485,11 @@ export class MqttYjsProvider extends SimpleEmitter {
 
     if (msg.t === "aw") {
       this.awareness.applyRemoteState(msg.sid, msg.a, msg.c || 0);
+      return;
+    }
+
+    if (msg.t === "sig" && msg.p !== undefined) {
+      this.emit("signal", [msg.p, msg.sid]);
     }
   }
 
